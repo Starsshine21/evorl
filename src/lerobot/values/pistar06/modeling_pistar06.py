@@ -16,10 +16,11 @@ import torch.nn.functional as functional
 from huggingface_hub import hf_hub_download
 from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
 from huggingface_hub.errors import HfHubHTTPError
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from torch import Tensor, nn
 
 from lerobot.policies.pretrained import ActionSelectKwargs, PreTrainedPolicy
+from lerobot.configs.policies import PreTrainedConfig
 from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
 from lerobot.utils.import_utils import _transformers_available
 from lerobot.utils.recording_annotations import EPISODE_SUCCESS, resolve_episode_success_label
@@ -27,12 +28,25 @@ from lerobot.values.pistar06.configuration_pistar06 import Pistar06Config
 from lerobot.values.pistar06.processor_pistar06 import PISTAR06_IMAGE_MASK_KEY, PISTAR06_IMAGES_KEY
 
 if TYPE_CHECKING or _transformers_available:
-    from transformers import AutoConfig, AutoImageProcessor, AutoModel, AutoModelForCausalLM
+    from transformers import (
+        AutoConfig,
+        AutoImageProcessor,
+        AutoModel,
+        AutoModelForCausalLM,
+        GemmaConfig,
+        GemmaModel,
+        SiglipVisionConfig,
+        SiglipVisionModel,
+    )
 else:
     AutoConfig = None
     AutoImageProcessor = None
     AutoModel = None
     AutoModelForCausalLM = None
+    GemmaConfig = None
+    GemmaModel = None
+    SiglipVisionConfig = None
+    SiglipVisionModel = None
 
 
 PISTAR06_SAVE_INFO = "pistar06_save_info.json"
@@ -252,6 +266,71 @@ def _load_language_model(
     return language_model
 
 
+def _infer_siglip_gemma_skeleton_from_state_dict(
+    state_dict: dict[str, Tensor],
+) -> tuple[nn.Module, nn.Module, tuple[int, int], tuple[float, float, float], tuple[float, float, float]]:
+    if SiglipVisionConfig is None or SiglipVisionModel is None or GemmaConfig is None or GemmaModel is None:
+        raise ImportError("transformers is not installed. Install with `pip install 'lerobot[pi0]'`.")
+
+    vision_patch = state_dict["model.vision_encoder.vision_model.embeddings.patch_embedding.weight"]
+    vision_pos = state_dict["model.vision_encoder.vision_model.embeddings.position_embedding.weight"]
+    vision_q = state_dict["model.vision_encoder.vision_model.encoder.layers.0.self_attn.q_proj.weight"]
+    vision_fc1 = state_dict["model.vision_encoder.vision_model.encoder.layers.0.mlp.fc1.weight"]
+    vision_layers = sorted(
+        {
+            int(k.split(".")[5])
+            for k in state_dict
+            if k.startswith("model.vision_encoder.vision_model.encoder.layers.")
+            and ".self_attn.q_proj.weight" in k
+        }
+    )
+    vision_hidden = int(vision_q.shape[0])
+    vision_intermediate = int(vision_fc1.shape[0])
+    patch_size = int(vision_patch.shape[-1])
+    image_size = int(round((vision_pos.shape[0] - 1) ** 0.5) * patch_size)
+    num_attention_heads = max(1, vision_hidden // 64)
+
+    vision_config = SiglipVisionConfig(
+        hidden_size=vision_hidden,
+        intermediate_size=vision_intermediate,
+        num_hidden_layers=len(vision_layers),
+        num_attention_heads=num_attention_heads,
+        image_size=image_size,
+        patch_size=patch_size,
+    )
+    vision_encoder = SiglipVisionModel(vision_config)
+
+    lang_embed = state_dict["model.language_model.embed_tokens.weight"]
+    lang_q = state_dict["model.language_model.layers.0.self_attn.q_proj.weight"]
+    lang_k = state_dict["model.language_model.layers.0.self_attn.k_proj.weight"]
+    lang_gate = state_dict["model.language_model.layers.0.mlp.gate_proj.weight"]
+    lang_layers = sorted(
+        {
+            int(k.split(".")[3])
+            for k in state_dict
+            if k.startswith("model.language_model.layers.") and ".self_attn.q_proj.weight" in k
+        }
+    )
+    hidden_size = int(lang_embed.shape[1])
+    vocab_size = int(lang_embed.shape[0])
+    intermediate_size = int(lang_gate.shape[0])
+    num_attention_heads = max(1, hidden_size // max(1, lang_k.shape[0]))
+    num_key_value_heads = max(1, lang_k.shape[0] // max(1, hidden_size // num_attention_heads))
+
+    language_config = GemmaConfig(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=len(lang_layers),
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=int(lang_k.shape[0] // num_key_value_heads),
+    )
+    language_model = GemmaModel(language_config)
+
+    return vision_encoder, language_model, (384, 384), (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)
+
+
 class Pistar06Model(nn.Module):
     def __init__(self, cfg: Pistar06Config):
         super().__init__()
@@ -321,6 +400,72 @@ class Pistar06Model(nn.Module):
         if cfg.freeze_vision_encoder:
             _freeze_module(self.vision_encoder)
 
+    @classmethod
+    def from_config_only(cls, cfg: Pistar06Config) -> "Pistar06Model":
+        if not cfg.pretrained_path:
+            raise ValueError("Pistar06Model.from_config_only requires cfg.pretrained_path to locate model.safetensors.")
+        instance = cls.__new__(cls)
+        nn.Module.__init__(instance)
+
+        if AutoModel is None:
+            raise ImportError("transformers is not installed. Install with `pip install 'lerobot[pi0]'`.")
+
+        instance.cfg = cfg
+        instance.model_dtype = _resolve_load_dtype(cfg.dtype)
+
+        state_dict = load_file(str(Path(cfg.pretrained_path) / SAFETENSORS_SINGLE_FILE), device="cpu")
+        (
+            instance.vision_encoder,
+            instance.language_model,
+            image_resolution,
+            image_mean,
+            image_std,
+        ) = _infer_siglip_gemma_skeleton_from_state_dict(state_dict)
+
+        instance.image_resolution = image_resolution
+        instance.register_buffer(
+            "image_mean",
+            torch.tensor(image_mean, dtype=torch.float32).view(1, 1, 3, 1, 1),
+            persistent=False,
+        )
+        instance.register_buffer(
+            "image_std",
+            torch.tensor(image_std, dtype=torch.float32).view(1, 1, 3, 1, 1),
+            persistent=False,
+        )
+
+        vision_feature_size = _extract_vision_feature_size(instance.vision_encoder)
+        language_hidden_size = _extract_hidden_size(instance.language_model)
+
+        instance.image_projector = nn.Sequential(
+            nn.Linear(vision_feature_size, cfg.fusion_hidden_dim),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+        )
+        instance.language_projector = nn.Sequential(
+            nn.Linear(language_hidden_size, cfg.fusion_hidden_dim),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+        )
+        instance.final_norm = nn.LayerNorm(cfg.fusion_hidden_dim * 2)
+        instance.value_head = nn.Sequential(
+            nn.Linear(cfg.fusion_hidden_dim * 2, cfg.fusion_hidden_dim),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.fusion_hidden_dim, cfg.num_bins),
+        )
+
+        if cfg.use_gradient_checkpointing:
+            _maybe_enable_gradient_checkpointing(instance.language_model)
+            _maybe_enable_gradient_checkpointing(instance.vision_encoder)
+
+        if cfg.freeze_language_model:
+            _freeze_module(instance.language_model)
+        if cfg.freeze_vision_encoder:
+            _freeze_module(instance.vision_encoder)
+
+        return instance
+
     def _encode_images(self, flat_images: Tensor) -> Tensor:
         if hasattr(self.vision_encoder, "get_image_features"):
             return self.vision_encoder.get_image_features(pixel_values=flat_images)
@@ -365,7 +510,7 @@ class Pistar06Model(nn.Module):
             if bool(torch.max(images) > 1.0) or bool(torch.min(images) < 0.0):
                 images = (images / 255.0).clamp(0.0, 1.0)
 
-        flat_images = images.view(bsize * num_cameras, *images.shape[2:])
+        flat_images = images.reshape(bsize * num_cameras, *images.shape[2:])
         if flat_images.shape[-2:] != self.image_resolution:
             flat_images = functional.interpolate(
                 flat_images,
@@ -377,7 +522,7 @@ class Pistar06Model(nn.Module):
         mean = self.image_mean.to(device=flat_images.device, dtype=flat_images.dtype).view(1, 3, 1, 1)
         std = self.image_std.to(device=flat_images.device, dtype=flat_images.dtype).view(1, 3, 1, 1)
         flat_images = (flat_images - mean) / std
-        flat_images = flat_images.view(
+        flat_images = flat_images.reshape(
             bsize,
             num_cameras,
             flat_images.shape[1],
@@ -465,12 +610,13 @@ class Pistar06Policy(PreTrainedPolicy):
         self,
         config: Pistar06Config,
         dataset_meta=None,
+        init_backbones: bool = True,
         **kwargs: Any,
     ):
         del dataset_meta, kwargs
         super().__init__(config)
         self.config = config
-        self.model = Pistar06Model(config)
+        self.model = Pistar06Model(config) if init_backbones else Pistar06Model.from_config_only(config)
 
         self.register_buffer(
             "bin_centers",
@@ -598,6 +744,44 @@ class Pistar06Policy(PreTrainedPolicy):
                     pretrained_name_or_path,
                 )
             effective_strict = False
+
+        model_id = str(pretrained_name_or_path)
+        if os.path.isdir(model_id) and save_info is not None and save_info.get("weights_mode") == "full":
+            if config is None:
+                config = PreTrainedConfig.from_pretrained(
+                    pretrained_name_or_path=pretrained_name_or_path,
+                    force_download=force_download,
+                    resume_download=resume_download,
+                    proxies=proxies,
+                    token=token,
+                    cache_dir=cache_dir,
+                    local_files_only=local_files_only,
+                    revision=revision,
+                    **kwargs,
+                )
+            if not isinstance(config, Pistar06Config):
+                raise TypeError(f"Expected Pistar06Config, got {type(config)}")
+            config.pretrained_path = model_id
+
+            instance = cls(config, init_backbones=False, **kwargs)
+            model_file = os.path.join(model_id, SAFETENSORS_SINGLE_FILE)
+            state_dict = load_file(model_file)
+            missing_keys, unexpected_keys = instance.load_state_dict(state_dict, strict=effective_strict)
+            filtered_unexpected_keys = [
+                key
+                for key in unexpected_keys
+                if not key.startswith("model.vision_encoder.text_model.")
+                and key not in {"model.vision_encoder.logit_bias", "model.vision_encoder.logit_scale"}
+                and not (
+                    key.startswith("model.language_model.layers.")
+                    and key.endswith((".self_attn.q_proj.bias", ".self_attn.k_proj.bias", ".self_attn.v_proj.bias"))
+                )
+            ]
+            from lerobot.policies.utils import log_model_loading_keys
+
+            log_model_loading_keys(missing_keys, filtered_unexpected_keys)
+            instance.eval()
+            return instance
 
         return super().from_pretrained(
             pretrained_name_or_path=pretrained_name_or_path,

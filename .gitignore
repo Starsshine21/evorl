@@ -178,3 +178,12 @@ outputs/
 *.xml
 *.part
 AGENTS.md
+
+
+click_mouse/
+dexjoco/checkpoints/
+gemma/
+logs/
+outputs/
+siglip2
+

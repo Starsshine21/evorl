@@ -16,6 +16,7 @@
 import concurrent.futures
 import contextlib
 import logging
+import os
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -701,6 +702,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.batch_encoding_size = batch_encoding_size
         self.episodes_since_last_encoding = 0
         self.vcodec = vcodec
+        self._acp_sidecar = None
 
         # Unused attributes
         self.image_writer = None
@@ -759,6 +761,23 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if self.delta_timestamps is not None:
             check_delta_timestamps(self.delta_timestamps, self.fps, self.tolerance_s)
             self.delta_indices = get_delta_indices(self.delta_timestamps, self.fps)
+
+        sidecar_path = os.environ.get("LEROBOT_ACP_SIDECAR_NPZ")
+        if sidecar_path:
+            payload = np.load(sidecar_path)
+            sidecar_index = np.asarray(payload["index"], dtype=np.int64)
+            max_index = int(np.max(sidecar_index)) if sidecar_index.size else -1
+            value_lookup = np.full(max_index + 1, np.nan, dtype=np.float32)
+            adv_lookup = np.full(max_index + 1, np.nan, dtype=np.float32)
+            ind_lookup = np.zeros(max_index + 1, dtype=np.int64)
+            value_lookup[sidecar_index] = np.asarray(payload["value"], dtype=np.float32)
+            adv_lookup[sidecar_index] = np.asarray(payload["advantage"], dtype=np.float32)
+            ind_lookup[sidecar_index] = np.asarray(payload["acp_indicator"], dtype=np.int64)
+            self._acp_sidecar = {
+                "value": value_lookup,
+                "advantage": adv_lookup,
+                "indicator": ind_lookup,
+            }
 
     def _close_writer(self) -> None:
         """Close and cleanup the parquet writer if it exists."""
@@ -874,7 +893,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
         """hf_dataset contains all the observations, states, actions, rewards, etc."""
         features = get_hf_features_from_features(self.features)
         hf_dataset = load_nested_dataset(self.root / "data", features=features, episodes=self.episodes)
-        hf_dataset.set_transform(hf_transform_to_torch)
+        if os.environ.get("LEROBOT_DISABLE_HF_TORCH_TRANSFORM", "0") != "1":
+            hf_dataset.set_transform(hf_transform_to_torch)
         return hf_dataset
 
     def _check_cached_episodes_sufficient(self) -> bool:
@@ -1094,6 +1114,18 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if "subtask_index" in self.features and self.meta.subtasks is not None:
             subtask_idx = item["subtask_index"].item()
             item["subtask"] = self.meta.subtasks.iloc[subtask_idx].name
+
+        if self._acp_sidecar is not None:
+            if abs_idx < len(self._acp_sidecar["indicator"]):
+                item["complementary_info.value"] = torch.tensor(
+                    self._acp_sidecar["value"][abs_idx], dtype=torch.float32
+                )
+                item["complementary_info.advantage"] = torch.tensor(
+                    self._acp_sidecar["advantage"][abs_idx], dtype=torch.float32
+                )
+                item["complementary_info.acp_indicator"] = torch.tensor(
+                    self._acp_sidecar["indicator"][abs_idx], dtype=torch.int64
+                )
 
         return item
 

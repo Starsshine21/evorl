@@ -73,6 +73,191 @@
 
 **LeRobot-aligned foundation:** we use LeRobot as the base of this codebase because its inference and data-collection logic are highly aligned with real-world RL workflows.
 
+### DexJoCo Verified Data Collection & Evaluation Path
+
+For the current `click_mouse` DexJoCo benchmark reproduction, the verified path is:
+
+- start an OpenPI policy server first
+- run the DexJoCo-side evaluator separately
+- keep visual observations enabled with `render_mode=rgb_array`
+- disable saved video files with `--no-record-video`
+- use `OPENPI_ACTION_CHUNK_TIMESTAMP_MODE=obs_plus_1`
+
+Two practical modes are verified:
+
+1. **data collection mode**: save per-episode raw rollout `.npz`
+2. **evaluation-only mode**: do not save raw rollout data, only keep the final success-rate file
+
+#### 1. Start the OpenPI policy server
+
+Run this in the `openpi` environment.
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate openpi
+cd /home/yangrongzheng/Evo-RL/dexjoco/openpi
+
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
+export PYTHONPATH=/home/yangrongzheng/Evo-RL/src:/home/yangrongzheng/Evo-RL/dexjoco/openpi/packages/openpi-client/src:/home/yangrongzheng/Evo-RL/dexjoco/openpi/src:$PYTHONPATH
+export CUDA_VISIBLE_DEVICES=6
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.2
+
+python ./scripts/serve_policy.py \
+  --port=8019 \
+  policy:checkpoint \
+  --policy.config=click_mouse \
+  --policy.dir=/home/yangrongzheng/Evo-RL/click_mouse/pi05_dexjoco_ckpt/click_mouse
+```
+
+This is the verified base-policy serving setup. If you want to evaluate another checkpoint, replace only `--policy.dir`.
+
+#### 2. Verified data collection probe
+
+Run this in the `dexjoco` environment. This is the verified collection path that saves raw rollout `.npz` files.
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate dexjoco
+cd /home/yangrongzheng/Evo-RL/dexjoco
+
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
+export PYTHONPATH=/home/yangrongzheng/Evo-RL/src:/home/yangrongzheng/Evo-RL/dexjoco/dexjoco:/home/yangrongzheng/Evo-RL/dexjoco/openpi/packages/openpi-client/src:$PYTHONPATH
+export MUJOCO_GL=egl
+export CUDA_VISIBLE_DEVICES=6
+export OPENPI_ACTION_CHUNK_TIMESTAMP_MODE=obs_plus_1
+
+python -u -m dexjoco_openpi_client.cli.evaluate \
+  --config=./configs/rand_obj/click_mouse.yaml \
+  --seed=0 \
+  --port=8019 \
+  --episodes=1 \
+  --render-mode=rgb_array \
+  --no-record-video \
+  --host=127.0.0.1 \
+  --output=/home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_eval_probe_rgb_novideo \
+  --raw-rollout-root=/home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_raw_probe_rgb_novideo
+```
+
+This generates:
+
+- success-rate summary under `outputs/dexjoco_click_mouse_eval_probe_rgb_novideo`
+- per-episode raw rollout `.npz` under `outputs/dexjoco_click_mouse_raw_probe_rgb_novideo`
+
+#### 3. Verified 200-episode data collection
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate dexjoco
+cd /home/yangrongzheng/Evo-RL/dexjoco
+
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
+export PYTHONPATH=/home/yangrongzheng/Evo-RL/src:/home/yangrongzheng/Evo-RL/dexjoco/dexjoco:/home/yangrongzheng/Evo-RL/dexjoco/openpi/packages/openpi-client/src:$PYTHONPATH
+export MUJOCO_GL=egl
+export CUDA_VISIBLE_DEVICES=6
+export OPENPI_ACTION_CHUNK_TIMESTAMP_MODE=obs_plus_1
+
+python -u -m dexjoco_openpi_client.cli.evaluate \
+  --config=./configs/rand_obj/click_mouse.yaml \
+  --seed=0 \
+  --port=8019 \
+  --episodes=200 \
+  --render-mode=rgb_array \
+  --no-record-video \
+  --host=127.0.0.1 \
+  --output=/home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_eval_200_rgb_novideo \
+  --raw-rollout-root=/home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_raw_200_rgb_novideo
+```
+
+After completion:
+
+```bash
+ls /home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_eval_200_rgb_novideo/success_rate_*
+ls /home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_raw_200_rgb_novideo | wc -l
+```
+
+#### 4. Evaluation-only mode (no raw rollout saved)
+
+If you only want success/failure statistics and do not want to save rollout data, use the same evaluator path but do **not** pass `--raw-rollout-root`.
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate dexjoco
+cd /home/yangrongzheng/Evo-RL/dexjoco
+
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
+export PYTHONPATH=/home/yangrongzheng/Evo-RL/src:/home/yangrongzheng/Evo-RL/dexjoco/dexjoco:/home/yangrongzheng/Evo-RL/dexjoco/openpi/packages/openpi-client/src:$PYTHONPATH
+export MUJOCO_GL=egl
+export CUDA_VISIBLE_DEVICES=6
+export OPENPI_ACTION_CHUNK_TIMESTAMP_MODE=obs_plus_1
+
+python -u -m dexjoco_openpi_client.cli.evaluate \
+  --config=./configs/rand_obj/click_mouse.yaml \
+  --seed=0 \
+  --port=8019 \
+  --episodes=200 \
+  --render-mode=rgb_array \
+  --no-record-video \
+  --host=127.0.0.1 \
+  --output=/home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_eval_nosave_200
+```
+
+This mode only keeps the final success-rate file under the output directory, for example:
+
+```bash
+ls /home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_eval_nosave_200/success_rate_*
+```
+
+#### Notes
+
+- The verified path uses `render_mode=rgb_array`; do not switch this to `none` if you want the previously validated collection behavior.
+- `--no-record-video` disables writing video files to disk, but still keeps image rendering active for policy inference.
+- `recollect_click_mouse_dataset_only.sh` is a wrapper around the verified evaluator + raw-rollout-export path; it does not start the policy server for you, so the server must already be running on the same port.
+
+#### 5. Value model training on the collected 200 episodes
+
+The verified 200-episode image rollout dataset and converted LeRobot dataset are currently located at:
+
+- raw rollout data: `/share_data/yangrongzheng/dexjoco_click_mouse_raw_200_rgb_novideo_img`
+- rollout summary dir: `/share_data/yangrongzheng/dexjoco_click_mouse_eval_200_rgb_novideo_img`
+- converted LeRobot dataset: `/share_data/yangrongzheng/click_mouse_value_train_200_img`
+
+To train the value model for 10k steps and save every 2k steps:
+
+```bash
+nohup env GPU=5 bash /home/yangrongzheng/Evo-RL/dexjoco/scripts/train_value_pi05_200_with_periodic_eval.sh > /tmp/train_value_pistar06_200_10k_gpu5.log 2>&1 &
+```
+
+Defaults used by this script:
+
+- raw input: `/share_data/yangrongzheng/dexjoco_click_mouse_raw_200_rgb_novideo_img`
+- LeRobot dataset: `/share_data/yangrongzheng/click_mouse_value_train_200_img`
+- output dir: `/share_data/yangrongzheng/value_train/click_mouse_pistar06_200_10k`
+- training steps: `10000`
+- checkpoint frequency: `2000`
+
+The script automatically converts raw `.npz` into LeRobot format if `meta/info.json` is missing.
+
+Monitor training with:
+
+```bash
+tail -f /tmp/train_value_pistar06_200_10k_gpu5.log
+```
+
+#### 6. OpenPI training smoke with ACP sidecar
+
+For the aligned JAX/OpenPI training path, the current smoke training entry is:
+
+```bash
+nohup env GPU=3 bash /home/yangrongzheng/Evo-RL/dexjoco/scripts/train_click_mouse_openpi_acp_smoke.sh > /tmp/train_click_mouse_openpi_acp_smoke_gpu3.log 2>&1 &
+```
+
+Monitor it with:
+
+```bash
+tail -f /tmp/train_click_mouse_openpi_acp_smoke_gpu3.log
+```
+
 <a id="installation"></a>
 
 ### 1) Installation

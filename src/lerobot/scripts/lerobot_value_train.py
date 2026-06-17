@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import logging
+import traceback
 import time
 from contextlib import nullcontext
 from pprint import pformat
@@ -240,35 +241,56 @@ def value_train(
     logged_first_prompt = False
 
     for _ in range(step, cfg.steps):
-        start_time = time.perf_counter()
-        batch = next(dl_iter)
-        if value_target_raw_batch_hook is not None:
-            batch = value_target_raw_batch_hook(batch, step)
-        batch = preprocessor(batch)
+        try:
+            start_time = time.perf_counter()
+            if is_main_process and step < 3:
+                logging.info("[debug] step=%s before next(dl_iter)", step)
+            batch = next(dl_iter)
+            if is_main_process and step < 3:
+                logging.info("[debug] step=%s after next(dl_iter) keys=%s", step, sorted(list(batch.keys())) if hasattr(batch, 'keys') else type(batch))
+            if value_target_raw_batch_hook is not None:
+                if is_main_process and step < 3:
+                    logging.info("[debug] step=%s before value_target_raw_batch_hook", step)
+                batch = value_target_raw_batch_hook(batch, step)
+                if is_main_process and step < 3:
+                    logging.info("[debug] step=%s after value_target_raw_batch_hook keys=%s", step, sorted(list(batch.keys())) if hasattr(batch, 'keys') else type(batch))
+            if is_main_process and step < 3:
+                logging.info("[debug] step=%s before preprocessor", step)
+            batch = preprocessor(batch)
+            if is_main_process and step < 3:
+                logging.info("[debug] step=%s after preprocessor keys=%s", step, sorted(list(batch.keys())) if hasattr(batch, 'keys') else type(batch))
 
-        if is_main_process and not logged_first_prompt and cfg.value.task_field in batch:
-            task_batch = batch[cfg.value.task_field]
-            if isinstance(task_batch, str):
-                first_prompt = task_batch
-            elif len(task_batch) > 0:
-                first_prompt = task_batch[0]
-            else:
-                first_prompt = None
-            if first_prompt is not None:
-                logging.info("First value prompt:\n%s", first_prompt)
-                logged_first_prompt = True
+            if is_main_process and not logged_first_prompt and cfg.value.task_field in batch:
+                task_batch = batch[cfg.value.task_field]
+                if isinstance(task_batch, str):
+                    first_prompt = task_batch
+                elif len(task_batch) > 0:
+                    first_prompt = task_batch[0]
+                else:
+                    first_prompt = None
+                if first_prompt is not None:
+                    logging.info("First value prompt:\n%s", first_prompt)
+                    logged_first_prompt = True
 
-        train_tracker.dataloading_s = time.perf_counter() - start_time
+            train_tracker.dataloading_s = time.perf_counter() - start_time
 
-        train_tracker, output_dict = update_policy(
-            train_tracker,
-            value_model,
-            batch,
-            optimizer,
-            cfg.optimizer.grad_clip_norm,
-            accelerator=accelerator,
-            lr_scheduler=lr_scheduler,
-        )
+            if is_main_process and step < 3:
+                logging.info("[debug] step=%s before update_policy", step)
+            train_tracker, output_dict = update_policy(
+                train_tracker,
+                value_model,
+                batch,
+                optimizer,
+                cfg.optimizer.grad_clip_norm,
+                accelerator=accelerator,
+                lr_scheduler=lr_scheduler,
+            )
+            if is_main_process and step < 3:
+                logging.info("[debug] step=%s after update_policy", step)
+        except BaseException as exc:
+            logging.exception("[debug] training loop failed at step=%s with %s", step, type(exc).__name__)
+            traceback.print_exc()
+            raise
 
         step += 1
         train_tracker.step()

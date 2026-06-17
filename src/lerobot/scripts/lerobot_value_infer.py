@@ -16,6 +16,7 @@
 
 import logging
 import math
+import os
 from pathlib import Path
 from pprint import pformat
 from typing import Any
@@ -531,7 +532,7 @@ def run_value_inference_pipeline(
         dataset,
         batch_size=cfg.runtime.batch_size,
         shuffle=False,
-        num_workers=cfg.runtime.num_workers,
+        num_workers=(0 if os.environ.get("LEROBOT_VALUE_INFER_SMOKE", "0") == "1" else cfg.runtime.num_workers),
         pin_memory=(device.type == "cuda"),
         drop_last=False,
     )
@@ -565,14 +566,24 @@ def run_value_inference_pipeline(
 
     with torch.no_grad():
         for raw_batch in eval_iter:
+            if accelerator.is_main_process and os.environ.get("LEROBOT_VALUE_INFER_SMOKE", "0") == "1":
+                logging.info("[smoke] got raw_batch keys=%s", sorted(raw_batch.keys()))
             batch_indices = raw_batch["index"]
             if not isinstance(batch_indices, torch.Tensor):
                 batch_indices = torch.as_tensor(batch_indices)
             batch_indices = batch_indices.to(device=device, dtype=torch.long, non_blocking=True)
 
+            if accelerator.is_main_process and os.environ.get("LEROBOT_VALUE_INFER_SMOKE", "0") == "1":
+                logging.info("[smoke] before preprocessor")
             processed_batch = preprocessor(raw_batch)
+            if accelerator.is_main_process and os.environ.get("LEROBOT_VALUE_INFER_SMOKE", "0") == "1":
+                logging.info("[smoke] after preprocessor keys=%s", sorted(processed_batch.keys()))
             with accelerator.autocast():
+                if accelerator.is_main_process and os.environ.get("LEROBOT_VALUE_INFER_SMOKE", "0") == "1":
+                    logging.info("[smoke] before predict_value")
                 predicted_value = accelerator.unwrap_model(value_policy).predict_value(processed_batch)
+                if accelerator.is_main_process and os.environ.get("LEROBOT_VALUE_INFER_SMOKE", "0") == "1":
+                    logging.info("[smoke] after predict_value")
 
             gathered_idx = accelerator.gather_for_metrics(batch_indices)
             gathered_val = accelerator.gather_for_metrics(predicted_value)

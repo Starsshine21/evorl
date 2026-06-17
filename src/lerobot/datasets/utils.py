@@ -17,6 +17,7 @@ import contextlib
 import importlib.resources
 import json
 import logging
+import os
 from collections import deque
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -32,7 +33,7 @@ import pyarrow.dataset as pa_ds
 import pyarrow.parquet as pq
 import torch
 from datasets import Dataset
-from datasets.table import embed_table_storage
+from datasets.table import InMemoryTable, embed_table_storage
 from huggingface_hub import DatasetCard, DatasetCardData, HfApi
 from huggingface_hub.errors import RevisionNotFoundError
 from PIL import Image as PILImage
@@ -125,16 +126,61 @@ def load_nested_dataset(
         # When no filtering needed, Dataset uses memory-mapped loading for efficiency
         # PyArrow loads the entire dataset into memory
         if episodes is None:
-            return Dataset.from_parquet([str(path) for path in paths], features=features)
+            cache_dir = os.environ.get("HF_DATASETS_CACHE")
+            try:
+                return Dataset.from_parquet([str(path) for path in paths], features=features, cache_dir=cache_dir)
+            except Exception as exc:
+                logging.warning("Dataset.from_parquet failed for %s with %s: %s; falling back to pyarrow.", pq_dir, type(exc).__name__, exc)
+                tables = [pq.ParquetFile(path).read() for path in paths]
+                table = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+                ds = Dataset(InMemoryTable(table))
+                if features is not None:
+                    ds = ds.cast(features)
+                return ds
 
-        arrow_dataset = pa_ds.dataset(paths, format="parquet")
-        filter_expr = pa_ds.field("episode_index").isin(episodes)
-        table = arrow_dataset.to_table(filter=filter_expr)
+        try:
+            arrow_dataset = pa_ds.dataset(paths, format="parquet")
+            filter_expr = pa_ds.field("episode_index").isin(episodes)
+            table = arrow_dataset.to_table(filter=filter_expr)
+            if features is not None:
+                table = table.cast(features.arrow_schema)
+            return Dataset(InMemoryTable(table))
+        except Exception as exc:
+            logging.warning(
+                "Filtered parquet read failed for %s with %s: %s; falling back to in-memory episode filtering.",
+                pq_dir,
+                type(exc).__name__,
+                exc,
+            )
+            episode_paths = sorted((pq_dir.parent / "meta" / "episodes").glob("*/*.parquet"))
+            if not episode_paths:
+                raise FileNotFoundError(f"No episode parquet files found under {pq_dir.parent / 'meta' / 'episodes'}")
 
-        if features is not None:
-            table = table.cast(features.arrow_schema)
+            episode_tables = [pq.ParquetFile(path).read() for path in episode_paths]
+            episode_table = episode_tables[0] if len(episode_tables) == 1 else pa.concat_tables(episode_tables)
+            episode_indices = np.asarray(episode_table["episode_index"].to_numpy(), dtype=np.int64)
+            from_indices = np.asarray(episode_table["dataset_from_index"].to_numpy(), dtype=np.int64)
+            to_indices = np.asarray(episode_table["dataset_to_index"].to_numpy(), dtype=np.int64)
 
-        return Dataset(table)
+            requested = np.asarray(episodes, dtype=np.int64)
+            ep_mask = np.isin(episode_indices, requested)
+            if not np.any(ep_mask):
+                raise ValueError(f"Requested episodes {episodes} not found in episode metadata")
+
+            ranges = list(zip(from_indices[ep_mask], to_indices[ep_mask], strict=True))
+
+            tables = [pq.ParquetFile(path).read() for path in paths]
+            table = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+            abs_index = np.asarray(table["index"].to_numpy(), dtype=np.int64)
+            mask = np.zeros(abs_index.shape[0], dtype=bool)
+            for start, end in ranges:
+                mask |= (abs_index >= start) & (abs_index < end)
+
+            filtered = table.filter(pa.array(mask))
+            ds = Dataset(InMemoryTable(filtered))
+            if features is not None:
+                ds = ds.cast(features)
+            return ds
 
 
 def get_parquet_num_frames(parquet_path: str | Path) -> int:
@@ -584,11 +630,12 @@ def get_hf_features_from_features(features: dict) -> datasets.Features:
         ValueError: If a feature has an unsupported shape.
     """
     hf_features = {}
+    decode_images = os.environ.get("LEROBOT_IMAGE_DECODE", "1") != "0"
     for key, ft in features.items():
         if ft["dtype"] == "video":
             continue
         elif ft["dtype"] == "image":
-            hf_features[key] = datasets.Image()
+            hf_features[key] = datasets.Image(decode=decode_images)
         elif ft["shape"] == (1,):
             hf_features[key] = datasets.Value(dtype=ft["dtype"])
         elif len(ft["shape"]) == 1:
