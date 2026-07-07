@@ -24,6 +24,7 @@ token IDs and attention masks, which are then added to the observation dictionar
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -49,6 +50,62 @@ if TYPE_CHECKING or _transformers_available:
 else:
     AutoProcessor = None
     AutoTokenizer = None
+
+
+class _SentencePieceTokenizerAdapter:
+    def __init__(self, model_path: str, padding_side: str = "right"):
+        try:
+            import sentencepiece as spm  # type: ignore
+        except ImportError as exc:
+            raise ImportError(
+                "sentencepiece is required when using OPENPI_PALIGEMMA_TOKENIZER_PATH. "
+                "Please install sentencepiece in the active environment."
+            ) from exc
+        self._sp = spm.SentencePieceProcessor(model_file=model_path)
+        self.padding_side = padding_side
+        self.bos_token_id = self._sp.bos_id()
+        self.eos_token_id = self._sp.eos_id()
+        self.vocab_size = self._sp.vocab_size()
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        ids = list(self._sp.encode(text, out_type=int))
+        if add_special_tokens and self.bos_token_id >= 0:
+            ids = [self.bos_token_id] + ids
+        return ids
+
+    def __call__(
+        self,
+        text: str | list[str],
+        max_length: int,
+        truncation: bool,
+        padding: str,
+        padding_side: str,
+        return_tensors: str = "pt",
+    ) -> dict[str, torch.Tensor]:
+        texts = [text] if isinstance(text, str) else text
+        input_ids = []
+        attention_masks = []
+        for item in texts:
+            ids = self.encode(item, add_special_tokens=True)
+            if truncation:
+                ids = ids[:max_length]
+            mask = [1] * len(ids)
+            if padding == "max_length" and len(ids) < max_length:
+                pad_len = max_length - len(ids)
+                pad_ids = [0] * pad_len
+                pad_mask = [0] * pad_len
+                if padding_side == "left":
+                    ids = pad_ids + ids
+                    mask = pad_mask + mask
+                else:
+                    ids = ids + pad_ids
+                    mask = mask + pad_mask
+            input_ids.append(ids)
+            attention_masks.append(mask)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attention_masks, dtype=torch.long),
+        }
 
 
 @dataclass
@@ -106,9 +163,15 @@ class TokenizerProcessorStep(ObservationProcessorStep):
             # Use provided tokenizer object directly
             self.input_tokenizer = self.tokenizer
         elif self.tokenizer_name is not None:
-            if AutoTokenizer is None:
-                raise ImportError("AutoTokenizer is not available")
-            self.input_tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
+            local_sp_model = os.environ.get("OPENPI_PALIGEMMA_TOKENIZER_PATH")
+            if local_sp_model and os.path.isfile(local_sp_model):
+                self.input_tokenizer = _SentencePieceTokenizerAdapter(
+                    local_sp_model, padding_side=self.padding_side
+                )
+            else:
+                if AutoTokenizer is None:
+                    raise ImportError("AutoTokenizer is not available")
+                self.input_tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
         else:
             raise ValueError(
                 "Either 'tokenizer' or 'tokenizer_name' must be provided. "
@@ -385,8 +448,11 @@ class ActionTokenizerProcessorStep(ActionProcessorStep):
                 "Pass a tokenizer object directly or a tokenizer name to auto-load."
             )
 
+        paligemma_tokenizer_name = os.environ.get(
+            "LEROBOT_PALIGEMMA_TOKENIZER_NAME", self.paligemma_tokenizer_name
+        )
         self._paligemma_tokenizer = AutoTokenizer.from_pretrained(
-            self.paligemma_tokenizer_name,
+            paligemma_tokenizer_name,
             trust_remote_code=self.trust_remote_code,
             add_eos_token=True,
             add_bos_token=False,

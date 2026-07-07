@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from pathlib import Path
 from typing import Any, TypedDict
 
 import torch
@@ -249,6 +250,17 @@ def make_pre_post_processors(
             policy configuration type.
     """
     if pretrained_path:
+        if isinstance(policy_cfg, PI05Config):
+            pre_cfg = Path(pretrained_path) / f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json"
+            post_cfg = Path(pretrained_path) / f"{POLICY_POSTPROCESSOR_DEFAULT_NAME}.json"
+            if not pre_cfg.exists() or not post_cfg.exists():
+                from lerobot.policies.pi05.processor_pi05 import make_pi05_pre_post_processors
+
+                return make_pi05_pre_post_processors(
+                    config=policy_cfg,
+                    dataset_stats=kwargs.get("dataset_stats"),
+                )
+
         # TODO(Steven): Temporary patch, implement correctly the processors for Gr00t
         if isinstance(policy_cfg, GrootConfig):
             # GROOT handles normalization in groot_pack_inputs_v3 step

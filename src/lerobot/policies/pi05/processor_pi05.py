@@ -16,6 +16,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
+import os
 from typing import Any
 
 import numpy as np
@@ -130,6 +131,8 @@ def make_pi05_pre_post_processors(
     """
 
     # Add remaining processors
+    paligemma_tokenizer_name = os.environ.get("LEROBOT_PALIGEMMA_TOKENIZER_NAME", "google/paligemma-3b-pt-224")
+
     input_steps: list[ProcessorStep] = [
         RenameObservationsProcessorStep(rename_map={}),  # To mimic the same processor as pretrained one
         AddBatchDimensionProcessorStep(),
@@ -142,7 +145,7 @@ def make_pi05_pre_post_processors(
         ),
         Pi05PrepareStateTokenizerProcessorStep(max_state_dim=config.max_state_dim),
         TokenizerProcessorStep(
-            tokenizer_name="google/paligemma-3b-pt-224",
+            tokenizer_name=paligemma_tokenizer_name,
             max_length=config.tokenizer_max_length,
             padding_side="right",
             padding="max_length",

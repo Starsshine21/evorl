@@ -176,7 +176,22 @@ ls /home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_eval_200_rgb_novideo/s
 ls /home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_raw_200_rgb_novideo | wc -l
 ```
 
-#### 4. Evaluation-only mode (no raw rollout saved)
+#### 4. ACP-conditional evaluation (ACP=1 prompt injection)
+
+To evaluate with ACP=1 (Advantage: positive) prompt injection, set the `OPENPI_DEFAULT_PROMPT` environment variable before starting the server:
+
+```bash
+# Terminal 1: Start server with ACP=1 prompt
+cd /home/yangrongzheng/Evo-RL/dexjoco/openpi && source ~/miniconda3/etc/profile.d/conda.sh && conda activate openpi && export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH && export PYTHONPATH=/home/yangrongzheng/Evo-RL/src:/home/yangrongzheng/Evo-RL/dexjoco/openpi/packages/openpi-client/src:/home/yangrongzheng/Evo-RL/dexjoco/openpi/src:$PYTHONPATH && export CUDA_VISIBLE_DEVICES=6 && export XLA_PYTHON_CLIENT_PREALLOCATE=false && export XLA_PYTHON_CLIENT_MEM_FRACTION=0.2 && export OPENPI_DEFAULT_PROMPT="click_mouse
+Advantage: positive" && python ./scripts/serve_policy.py --port=8005 policy:checkpoint --policy.config=click_mouse --policy.dir=/home/yangrongzheng/Evo-RL/dexjoco/checkpoints/pi05_ckpts/click_mouse/click_mouse20260622/29999
+
+# Terminal 2: Run evaluation (after server is ready)
+cd /home/yangrongzheng/Evo-RL/dexjoco && source ~/miniconda3/etc/profile.d/conda.sh && conda activate dexjoco && export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH && export PYTHONPATH=/home/yangrongzheng/Evo-RL/src:/home/yangrongzheng/Evo-RL/dexjoco/dexjoco:/home/yangrongzheng/Evo-RL/dexjoco/openpi/packages/openpi-client/src:$PYTHONPATH && export MUJOCO_GL=egl && export CUDA_VISIBLE_DEVICES=0 && export OPENPI_ACTION_CHUNK_TIMESTAMP_MODE=obs_plus_1 && python -u -m dexjoco_openpi_client.cli.evaluate --config=./configs/rand_obj/click_mouse.yaml --seed=0 --port=8005 --episodes=20 --render-mode=rgb_array --no-record-video --host=127.0.0.1 --output=/home/yangrongzheng/Evo-RL/outputs/eval_ckpt29999_acp1
+```
+
+This injects `Advantage: positive` into the task prompt, so the policy generates actions conditioned on ACP=1.
+
+#### 5. Evaluation-only mode (no raw rollout saved)
 
 If you only want success/failure statistics and do not want to save rollout data, use the same evaluator path but do **not** pass `--raw-rollout-root`.
 
@@ -214,6 +229,52 @@ ls /home/yangrongzheng/Evo-RL/outputs/dexjoco_click_mouse_eval_nosave_200/succes
 - `--no-record-video` disables writing video files to disk, but still keeps image rendering active for policy inference.
 - `recollect_click_mouse_dataset_only.sh` is a wrapper around the verified evaluator + raw-rollout-export path; it does not start the policy server for you, so the server must already be running on the same port.
 
+#### 4.1 Faithful EvoRL ACP-positive rollout collection
+
+If you want rollout collection to reuse **EvoRL's own ACP inference implementation** instead of inventing a separate DexJoCo-only path, use the ACP-positive collection script below.
+
+This path reuses the same task/prompt tagging helper used by EvoRL HIL inference:
+
+- `src/lerobot/scripts/recording_hil.py`
+- `src/lerobot/rl/acp_tags.py`
+
+Specifically, rollout prompt injection is implemented by calling:
+
+```python
+build_acp_tagged_task(task, is_positive=True)
+```
+
+The DexJoCo rollout entrypoint now reuses that exact helper when `OPENPI_FORCE_ACP_POSITIVE=1` is set.
+
+To collect 200 episodes with the trained `9999` checkpoint and save the raw data under `/share_data/yangrongzheng/`:
+
+```bash
+nohup bash /home/yangrongzheng/Evo-RL/dexjoco/scripts/recollect_click_mouse_9999_acp_positive_to_share.sh > /tmp/recollect_click_mouse_9999_acp1.stdout 2>&1 &
+```
+
+Defaults used by this script:
+
+- policy checkpoint: `/home/yangrongzheng/Evo-RL/dexjoco/checkpoints/pi05_ckpts/click_mouse/click_mouse20260615/9999`
+- GPU: `6`
+- port: `8019`
+- episodes: `200`
+- ACP rollout mode: `OPENPI_FORCE_ACP_POSITIVE=1`
+- timestamp mode: `OPENPI_ACTION_CHUNK_TIMESTAMP_MODE=obs_plus_1`
+
+Outputs:
+
+- raw rollout data: `/share_data/yangrongzheng/dexjoco_click_mouse_raw_200_rgb_novideo_img_acp1_9999`
+- rollout summary dir: `/share_data/yangrongzheng/dexjoco_click_mouse_eval_200_rgb_novideo_img_acp1_9999`
+- converted LeRobot dataset: `/share_data/yangrongzheng/click_mouse_value_train_200_img_acp1_9999`
+
+Useful logs:
+
+```bash
+tail -f /tmp/recollect_click_mouse_9999_acp1.stdout
+tail -f /tmp/click_mouse_9999_acp1_server.log
+tail -f /tmp/click_mouse_9999_acp1_collect.log
+```
+
 #### 5. Value model training on the collected 200 episodes
 
 The verified 200-episode image rollout dataset and converted LeRobot dataset are currently located at:
@@ -250,6 +311,42 @@ For the aligned JAX/OpenPI training path, the current smoke training entry is:
 
 ```bash
 nohup env GPU=3 bash /home/yangrongzheng/Evo-RL/dexjoco/scripts/train_click_mouse_openpi_acp_smoke.sh > /tmp/train_click_mouse_openpi_acp_smoke_gpu3.log 2>&1 &
+```
+
+For `click_mouse`, do **not** rely on the converted LeRobot parquet dataset under
+`/share_data/yangrongzheng/click_mouse/...` for OpenPI training. On the current environment,
+that path can fail during parquet loading with PyArrow nested-chunk conversion errors.
+
+Use the verified raw rollout NPZ path instead:
+
+```bash
+cd /home/yangrongzheng/Evo-RL/dexjoco/openpi && \
+source ~/miniconda3/etc/profile.d/conda.sh && \
+conda activate openpi && \
+export HF_DATASETS_CACHE=/tmp/hf_datasets_cache && \
+mkdir -p /tmp/hf_datasets_cache && \
+export PYTHONPATH=/home/yangrongzheng/Evo-RL/src:$PYTHONPATH && \
+export OPENPI_RAW_NPZ_ROOT=/share_data/yangrongzheng/dexjoco_click_mouse_raw_200_rgb_novideo_img && \
+CUDA_VISIBLE_DEVICES=7 \
+LEROBOT_ACP_SIDECAR_NPZ=/tmp/acp_sidecar.npz \
+LEROBOT_ACP_DROPOUT=0.3 \
+nohup python scripts/train.py click_mouse --overwrite > /tmp/train_large2.log 2>&1 &
+```
+
+To resume the same day’s run, keep the same `OPENPI_RAW_NPZ_ROOT` export and switch to `--resume`:
+
+```bash
+cd /home/yangrongzheng/Evo-RL/dexjoco/openpi && \
+source ~/miniconda3/etc/profile.d/conda.sh && \
+conda activate openpi && \
+export HF_DATASETS_CACHE=/tmp/hf_datasets_cache && \
+mkdir -p /tmp/hf_datasets_cache && \
+export PYTHONPATH=/home/yangrongzheng/Evo-RL/src:$PYTHONPATH && \
+export OPENPI_RAW_NPZ_ROOT=/share_data/yangrongzheng/dexjoco_click_mouse_raw_200_rgb_novideo_img && \
+CUDA_VISIBLE_DEVICES=7 \
+LEROBOT_ACP_SIDECAR_NPZ=/tmp/acp_sidecar.npz \
+LEROBOT_ACP_DROPOUT=0.3 \
+nohup python scripts/train.py click_mouse --resume > /tmp/train_large_resume.log 2>&1 &
 ```
 
 Monitor it with:
@@ -641,6 +738,8 @@ lerobot-train \
   --policy.repo_id=<HF_USERNAME_OR_ORG>/<POLICY_REPO>
 ```
 
+Note: if your local LeRobot parquet contains nested image structs that fail in `lerobot-train`, first export a train-safe dataset (for example with `dexjoco/scripts/raw_npz_to_lerobot_trainsafe.py`) and point `--dataset.root` / `--dataset.repo_id` to that train-safe directory instead of the original dataset.
+
 `--acp.indicator_dropout_prob` controls tag drop rate in task text; `0.3` helps learn both tagged and untagged conditions.
 
 Important checks:
@@ -699,6 +798,17 @@ lerobot-edit-dataset \
   --operation.type=merge \
   --operation.repo_ids="['<HF_USERNAME_OR_ORG>/<DATASET_ROUND_1>','<HF_USERNAME_OR_ORG>/<DATASET_ROUND_2>']"
 ```
+
+注意：gitignore里的这些需要补全：click_mouse/
+dexjoco/checkpoints/
+dexjoco/dexjoco/
+gemma/
+logs/
+outputs/
+siglip2
+website/
+tests/
+
 
 Additional data attributes vs default `lerobot-record` behavior:
 

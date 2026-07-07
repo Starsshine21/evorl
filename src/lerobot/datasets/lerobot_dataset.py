@@ -893,8 +893,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
         """hf_dataset contains all the observations, states, actions, rewards, etc."""
         features = get_hf_features_from_features(self.features)
         hf_dataset = load_nested_dataset(self.root / "data", features=features, episodes=self.episodes)
-        if os.environ.get("LEROBOT_DISABLE_HF_TORCH_TRANSFORM", "0") != "1":
-            hf_dataset.set_transform(hf_transform_to_torch)
+        
+        hf_dataset.set_transform(hf_transform_to_torch)
         return hf_dataset
 
     def _check_cached_episodes_sufficient(self) -> bool:

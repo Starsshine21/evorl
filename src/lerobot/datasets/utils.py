@@ -29,6 +29,7 @@ import numpy as np
 import packaging.version
 import pandas
 import pandas as pd
+import pyarrow as pa
 import pyarrow.dataset as pa_ds
 import pyarrow.parquet as pq
 import torch
@@ -36,6 +37,8 @@ from datasets import Dataset
 from datasets.table import InMemoryTable, embed_table_storage
 from huggingface_hub import DatasetCard, DatasetCardData, HfApi
 from huggingface_hub.errors import RevisionNotFoundError
+from io import BytesIO
+
 from PIL import Image as PILImage
 from torchvision import transforms
 
@@ -130,9 +133,12 @@ def load_nested_dataset(
             try:
                 return Dataset.from_parquet([str(path) for path in paths], features=features, cache_dir=cache_dir)
             except Exception as exc:
-                logging.warning("Dataset.from_parquet failed for %s with %s: %s; falling back to pyarrow.", pq_dir, type(exc).__name__, exc)
-                tables = [pq.ParquetFile(path).read() for path in paths]
-                table = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+                logging.warning("Dataset.from_parquet failed for %s with %s: %s; falling back to pyarrow dataset.", pq_dir, type(exc).__name__, exc)
+                dataset = pa_ds.dataset(paths, format="parquet")
+                all_batches = []
+                for batch in dataset.scanner().iter_batches():
+                    all_batches.append(batch)
+                table = pa.Table.from_batches(all_batches)
                 ds = Dataset(InMemoryTable(table))
                 if features is not None:
                     ds = ds.cast(features)
@@ -480,6 +486,22 @@ def hf_transform_to_torch(items_dict: dict[str, list[Any]]) -> dict[str, list[to
     """
     for key in items_dict:
         first_item = items_dict[key][0]
+        if isinstance(first_item, dict) and set(first_item.keys()) == {"bytes", "path"}:
+            decoded_images = []
+            for image_item in items_dict[key]:
+                if image_item["bytes"] is not None:
+                    decoded_images.append(PILImage.open(BytesIO(image_item["bytes"])).convert("RGB"))
+                elif image_item["path"]:
+                    decoded_images.append(PILImage.open(image_item["path"]).convert("RGB"))
+                else:
+                    decoded_images.append(None)
+            items_dict[key] = decoded_images
+            first_item = items_dict[key][0]
+
+        elif isinstance(first_item, str) and key.startswith("observation.images."):
+            items_dict[key] = [PILImage.open(path).convert("RGB") for path in items_dict[key]]
+            first_item = items_dict[key][0]
+
         if isinstance(first_item, PILImage.Image):
             to_tensor = transforms.ToTensor()
             items_dict[key] = [to_tensor(img) for img in items_dict[key]]
@@ -635,7 +657,10 @@ def get_hf_features_from_features(features: dict) -> datasets.Features:
         if ft["dtype"] == "video":
             continue
         elif ft["dtype"] == "image":
-            hf_features[key] = datasets.Image(decode=decode_images)
+            if decode_images:
+                hf_features[key] = datasets.Image(decode=True)
+            else:
+                hf_features[key] = datasets.Value(dtype="string")
         elif ft["shape"] == (1,):
             hf_features[key] = datasets.Value(dtype=ft["dtype"])
         elif len(ft["shape"]) == 1:

@@ -182,8 +182,10 @@ AGENTS.md
 
 click_mouse/
 dexjoco/checkpoints/
+dexjoco/dexjoco/
 gemma/
 logs/
 outputs/
 siglip2
-
+website/
+tests/
