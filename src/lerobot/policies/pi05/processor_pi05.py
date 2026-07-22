@@ -29,6 +29,7 @@ from lerobot.processor import (
     AddBatchDimensionProcessorStep,
     DeviceProcessorStep,
     NormalizerProcessorStep,
+    ObservationProcessorStep,
     PolicyAction,
     PolicyProcessorPipeline,
     ProcessorStep,
@@ -40,6 +41,8 @@ from lerobot.processor import (
 from lerobot.processor.converters import policy_action_to_transition, transition_to_policy_action
 from lerobot.processor.core import EnvTransition, TransitionKey
 from lerobot.utils.constants import (
+    OBS_LANGUAGE_ATTENTION_MASK,
+    OBS_LANGUAGE_TOKENS,
     OBS_STATE,
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
@@ -98,6 +101,39 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
         return features
 
 
+@ProcessorStepRegistry.register(name="val_dummy_tokenizer_processor_step")
+class _VALDummyTokenizerProcessorStep(ObservationProcessorStep):
+    """Dummy tokenizer step for VAL mode: creates placeholder language tokens.
+
+    In VAL mode, language prompt embedding is bypassed entirely - the latent_z vector
+    serves as the prefix token. We still need to create dummy token tensors for model
+    compatibility since the model expecting OBS_LANGUAGE_TOKENS keys in the batch.
+    """
+
+    max_length: int = 200
+
+    def observation(self, observation):
+        import torch
+
+        batch_size = 1
+        for key, val in observation.items():
+            if hasattr(val, "shape") and len(val.shape) > 0:
+                batch_size = val.shape[0]
+                break
+
+        obs = dict(observation)
+        obs[OBS_LANGUAGE_TOKENS] = torch.zeros(batch_size, self.max_length, dtype=torch.long)
+        obs[OBS_LANGUAGE_ATTENTION_MASK] = torch.zeros(batch_size, self.max_length, dtype=torch.bool)
+        obs[OBS_LANGUAGE_ATTENTION_MASK][:, 0] = True
+        return obs
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
+
+
+
 def make_pi05_pre_post_processors(
     config: PI05Config,
     dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
@@ -115,6 +151,9 @@ def make_pi05_pre_post_processors(
     4. Appending a newline character to the task description for tokenizer compatibility.
     5. Tokenizing the text prompt using the PaliGemma tokenizer.
     6. Moving all data to the specified device.
+
+    When VAL is enabled, the tokenizer step is skipped and a dummy token tensor is created,
+    since the latent_z prefix token replaces the language prompt entirely.
 
     The post-processing pipeline handles the model's output by:
     1. Moving data to the CPU.
@@ -143,15 +182,24 @@ def make_pi05_pre_post_processors(
             norm_map=config.normalization_mapping,
             stats=dataset_stats,
         ),
-        Pi05PrepareStateTokenizerProcessorStep(max_state_dim=config.max_state_dim),
-        TokenizerProcessorStep(
-            tokenizer_name=paligemma_tokenizer_name,
-            max_length=config.tokenizer_max_length,
-            padding_side="right",
-            padding="max_length",
-        ),
-        DeviceProcessorStep(device=config.device),
     ]
+
+    if config.val_config.enable:
+        # VAL mode: skip language tokenization, create dummy tokens for model compatibility
+        # The latent_z prefix token replaces the language prompt entirely
+        input_steps.append(_VALDummyTokenizerProcessorStep(max_length=config.tokenizer_max_length))
+    else:
+        input_steps.append(Pi05PrepareStateTokenizerProcessorStep(max_state_dim=config.max_state_dim))
+        input_steps.append(
+            TokenizerProcessorStep(
+                tokenizer_name=paligemma_tokenizer_name,
+                max_length=config.tokenizer_max_length,
+                padding_side="right",
+                padding="max_length",
+            )
+        )
+
+    input_steps.append(DeviceProcessorStep(device=config.device))
 
     output_steps: list[ProcessorStep] = [
         UnnormalizerProcessorStep(

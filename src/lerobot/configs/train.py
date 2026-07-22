@@ -34,6 +34,15 @@ TRAIN_CONFIG_NAME = "train_config.json"
 
 
 @dataclass
+class VALConfig:
+    enable: bool = False
+    beta_kl: float = 0.01
+    advantage_threshold_ratio: float = 0.3
+    advantage_field: str = "complementary_info.advantage"
+    z_gold_path: str | None = None
+
+
+@dataclass
 class ACPConfig:
     enable: bool = False
     indicator_field: str = "complementary_info.acp_indicator"
@@ -74,6 +83,7 @@ class TrainPipelineConfig(HubMixin):
     wandb: WandBConfig = field(default_factory=WandBConfig)
     peft: PeftConfig | None = None
     acp: ACPConfig = field(default_factory=ACPConfig)
+    val: VALConfig = field(default_factory=VALConfig)
 
     # RA-BC (Reward-Aligned Behavior Cloning) parameters
     use_rabc: bool = False  # Enable reward-weighted training
@@ -152,6 +162,14 @@ class TrainPipelineConfig(HubMixin):
             raise ValueError("'acp.indicator_dropout_prob' must be within [0, 1].")
         if self.acp.enable and not self.acp.indicator_field:
             raise ValueError("'acp.indicator_field' must be set when 'acp.enable=true'.")
+
+        if self.val.enable:
+            if not 0.0 < self.val.beta_kl:
+                raise ValueError("'val.beta_kl' must be positive.")
+            if not 0.0 < self.val.advantage_threshold_ratio <= 1.0:
+                raise ValueError("'val.advantage_threshold_ratio' must be within (0, 1].")
+            if self.acp.enable and self.val.enable:
+                raise ValueError("ACP and VAL cannot be enabled simultaneously. Choose one advantage conditioning method.")
 
         if self.use_rabc and not self.rabc_progress_path:
             # Auto-detect from dataset path

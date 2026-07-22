@@ -23,6 +23,16 @@ from lerobot.optim.schedulers import CosineDecayWithWarmupSchedulerConfig
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
+
+@dataclass
+class VALConfig:
+    enable: bool = False
+    latent_dim: int = 128
+    beta_kl: float = 0.01
+    advantage_threshold_ratio: float = 0.3
+    z_gold_path: str | None = None
+    freeze_encoder_weights: bool = False
+
 DEFAULT_IMAGE_SIZE = 224
 
 
@@ -80,6 +90,9 @@ class PI05Config(PreTrainedConfig):
     # Finetuning settings
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections
+
+    # VAL (Variational Advantage Latents) settings
+    val_config: VALConfig = field(default_factory=VALConfig)
 
     # Optimizer settings: see openpi `AdamW`
     optimizer_lr: float = 2.5e-5  # see openpi `CosineDecaySchedule: peak_lr`

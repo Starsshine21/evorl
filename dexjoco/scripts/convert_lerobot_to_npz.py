@@ -25,16 +25,18 @@ import polars as pl
 from PIL import Image
 
 
-def decode_image_bytes(img_struct: dict | bytes | bytearray) -> np.ndarray:
-    """Decode PNG/JPEG binary data to RGB numpy array."""
+def decode_image_bytes(img_struct: dict | bytes | bytearray | str) -> np.ndarray:
+    """Decode image payload or image path to RGB numpy array."""
     if isinstance(img_struct, dict):
         img_bytes = img_struct.get("bytes", b"")
+        img = Image.open(io.BytesIO(img_bytes))
     elif isinstance(img_struct, (bytes, bytearray)):
         img_bytes = img_struct
+        img = Image.open(io.BytesIO(img_bytes))
+    elif isinstance(img_struct, str):
+        img = Image.open(img_struct)
     else:
         raise ValueError(f"Unknown image type: {type(img_struct)}")
-
-    img = Image.open(io.BytesIO(img_bytes))
     if img.mode != "RGB":
         img = img.convert("RGB")
     return np.asarray(img, dtype=np.uint8)

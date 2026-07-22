@@ -56,6 +56,83 @@ from lerobot.utils.utils import (
 )
 
 
+def _compute_val_composite_loss(
+    policy: PreTrainedPolicy,
+    batch: Any,
+    beta_kl: float,
+    advantage_threshold_ratio: float,
+    advantage_field: str,
+    accelerator: Accelerator,
+) -> tuple[Tensor, dict]:
+    """Compute VAL composite loss: advantage-weighted reconstruction + beta * KL.
+
+    During VAL training, the policy.forward() already returns recon_losses (per-element MSE)
+    and kl_loss. This function applies advantage-based weighting to the reconstruction loss
+    and combines with KL regularization.
+
+    Args:
+        policy: The PI05 policy (with VAL encoder).
+        batch: Training batch dict containing observations, actions, and optionally advantage values.
+        beta_kl: Weight for KL divergence regularization.
+        advantage_threshold_ratio: Fraction of samples to keep (top-k by advantage).
+        advantage_field: Batch key for pre-computed advantage values.
+        accelerator: Accelerator for autocast context.
+
+    Returns:
+        total_loss: Scalar combined loss for backward().
+        output_dict: Dict with logging metrics.
+    """
+    run_cfg = policy.config.val_config
+
+    # Run forward with VAL to get recon_losses and kl_loss from the policy
+    # The policy's _compute_val_loss handles the CVAE encoding internally.
+    # We need per-sample losses for advantage weighting.
+    images, img_masks = policy._preprocess_images(batch)
+    tokens, masks = batch["observation.language.tokens"], batch["observation.language.attention_mask"]
+    actions = policy.prepare_action(batch)
+
+    with accelerator.autocast():
+        recon_losses, kl_loss = policy._compute_val_loss(images, img_masks, tokens, masks, actions)
+
+        # recon_losses: [B, chunk_size, action_dim] -> per_sample recon: [B]
+        per_sample_recon = recon_losses.mean(dim=(1, 2))
+
+        # Advantage weighting: compute advantage-based mask/weights
+        advantage_weights = None
+        if advantage_field in batch:
+            advantages = batch[advantage_field]
+            if isinstance(advantages, Tensor):
+                advantages = advantages.float().to(per_sample_recon.device)
+                if advantages.ndim > 1:
+                    advantages = advantages.mean(dim=tuple(range(1, advantages.ndim)))
+                # Top-k thresholding
+                threshold = torch.quantile(advantages, 1.0 - advantage_threshold_ratio)
+                advantage_weights = (advantages >= threshold).float()
+            else:
+                advantages_tensor = torch.as_tensor(advantages, dtype=torch.float32, device=per_sample_recon.device)
+                threshold = torch.quantile(advantages_tensor, 1.0 - advantage_threshold_ratio)
+                advantage_weights = (advantages_tensor >= threshold).float()
+
+        if advantage_weights is not None and advantage_weights.sum() > 0:
+            weighted_recon = (per_sample_recon * advantage_weights).sum() / (advantage_weights.sum() + 1e-6)
+        else:
+            # Fallback: use all samples with mean weighting
+            weighted_recon = per_sample_recon.mean()
+
+        total_loss = weighted_recon + beta_kl * kl_loss
+
+    output_dict = {
+        "loss": total_loss.item(),
+        "recon_loss": weighted_recon.item(),
+        "kl_loss": kl_loss.item() if isinstance(kl_loss, Tensor) else float(kl_loss),
+        "kl_beta": beta_kl,
+    }
+    if advantage_weights is not None:
+        output_dict["val_active_ratio"] = advantage_weights.mean().item()
+
+    return total_loss, output_dict
+
+
 def update_policy(
     train_metrics: MetricsTracker,
     policy: PreTrainedPolicy,
@@ -100,8 +177,14 @@ def update_policy(
 
     # Let accelerator handle mixed precision
     with accelerator.autocast():
+        # VAL composite loss path
+        if cfg.val.enable:
+            loss, output_dict = _compute_val_composite_loss(
+                policy, batch, cfg.val.beta_kl, cfg.val.advantage_threshold_ratio,
+                cfg.val.advantage_field, accelerator
+            )
         # Use per-sample loss when RA-BC is enabled for proper weighting
-        if rabc_batch_weights is not None:
+        elif rabc_batch_weights is not None:
             # Get per-sample losses
             per_sample_loss, output_dict = policy.forward(batch, reduction="none")
 

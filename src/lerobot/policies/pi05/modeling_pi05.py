@@ -72,7 +72,7 @@ else:
     PaliGemmaForConditionalGeneration = None
 
 from lerobot.configs.policies import PreTrainedConfig
-from lerobot.policies.pi05.configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config
+from lerobot.policies.pi05.configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config, VALConfig
 from lerobot.policies.pretrained import PreTrainedPolicy, T
 from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.utils.constants import (
@@ -562,6 +562,70 @@ class PaliGemmaWithExpertModel(
         return [prefix_output, suffix_output], prefix_past_key_values
 
 
+class VALEncoder(nn.Module):
+    """Variational Advantage Latents Encoder.
+
+    Encodes visual features (from SigLIP backbone) and action chunks into a
+    continuous latent space that captures action advantage information.
+    Uses standard CVAE reparameterization trick for differentiable sampling.
+    """
+
+    def __init__(self, vision_dim: int, action_dim: int, latent_dim: int, llm_embed_dim: int):
+        super().__init__()
+        self.latent_dim = latent_dim
+
+        # Symmetric MLP encoder: concatenate vision_pooled + action_pooled -> latent params
+        encoder_input_dim = vision_dim + action_dim
+        self.encoder = nn.Sequential(
+            nn.Linear(encoder_input_dim, 512),
+            nn.SiLU(),
+            nn.Linear(512, 256),
+            nn.SiLU(),
+        )
+        self.fc_mu = nn.Linear(256, latent_dim)
+        self.fc_logvar = nn.Linear(256, latent_dim)
+
+        # Projection layer: map latent z to LLM embedding dimension so it can act as a prefix token
+        self.z_projection = nn.Linear(latent_dim, llm_embed_dim)
+
+    def encode(self, vision_features: Tensor, action_chunk: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Encode vision features and action chunk into latent distribution and sample z.
+
+        Args:
+            vision_features: [B, vision_dim] pooled vision features from SigLIP backbone.
+            action_chunk: [B, action_dim] flattened action sequence.
+
+        Returns:
+            z: [B, latent_dim] sampled latent vector (with reparameterization trick).
+            mu: [B, latent_dim] mean of the latent distribution.
+            logvar: [B, latent_dim] log-variance of the latent distribution.
+        """
+        x = torch.cat([vision_features, action_chunk], dim=-1)
+        h = self.encoder(x)
+        mu = self.fc_mu(h)
+        logvar = self.fc_logvar(h)
+        z = self.reparameterize(mu, logvar)
+        return z, mu, logvar
+
+    def reparameterize(self, mu: Tensor, logvar: Tensor) -> Tensor:
+        """Standard Gaussian reparameterization trick: z = mu + sigma * eps."""
+        if self.training:
+            std = torch.exp(0.5 * logvar)
+            eps = torch.randn_like(std)
+            return mu + eps * std
+        return mu
+
+    def project_z(self, z: Tensor) -> Tensor:
+        """Project latent z to LLM embedding dimension for prefix token injection."""
+        return self.z_projection(z)
+
+    def forward(self, vision_features: Tensor, action_chunk: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Full forward pass returning projected z, raw z, mu, logvar."""
+        z, mu, logvar = self.encode(vision_features, action_chunk)
+        z_proj = self.project_z(z)
+        return z_proj, z, mu, logvar
+
+
 class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     """Core PI05 PyTorch model."""
 
@@ -593,6 +657,20 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         self.time_mlp_in = nn.Linear(action_expert_config.width, action_expert_config.width)
         self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
+
+        # VAL encoder: encodes vision features + action chunk into latent advantage space
+        self.val_encoder: VALEncoder | None = None
+        self._val_enabled = config.val_config.enable
+        if self._val_enabled:
+            # Vision features are pooled to paligemma width (2048 for gemma_2b)
+            vision_dim = paligemma_config.width
+            action_dim_flat = config.max_action_dim * config.chunk_size
+            self.val_encoder = VALEncoder(
+                vision_dim=vision_dim,
+                action_dim=action_dim_flat,
+                latent_dim=config.val_config.latent_dim,
+                llm_embed_dim=action_expert_config.width,
+            )
 
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
@@ -751,8 +829,27 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, images, img_masks, tokens, masks, actions, noise=None, time=None) -> Tensor:
-        """Do a full training forward pass and compute the loss."""
+    def forward(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        actions,
+        noise=None,
+        time=None,
+        latent_z: Tensor | None = None,
+    ) -> Tensor:
+        """Do a full training forward pass and compute the loss.
+
+        Args:
+            latent_z: Optional [B, llm_embed_dim] projected latent vector from VALEncoder.
+                If provided, it is prepended as a prefix token to the action expert suffix,
+                bypassing the language prompt embedding logic.
+
+        Returns:
+            Per-element MSE loss tensor of shape [B, chunk_size, action_dim].
+        """
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
 
@@ -763,7 +860,12 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
+        # When latent_z is provided, we skip language token embedding and inject z as prefix token
+        if latent_z is not None and self._val_enabled:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self._embed_prefix_with_latent(images, img_masks, latent_z)
+        else:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
+
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
 
         if (
@@ -806,6 +908,58 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return F.mse_loss(u_t, v_t, reduction="none")
 
+    def _embed_prefix_with_latent(
+        self, images, img_masks, latent_z: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Embed images and prepend latent_z as a prefix token.
+
+        When latent_z is injected, language prompt tokens are skipped entirely.
+        The sequence becomes: [z_proj, img_tokens...]
+
+        Args:
+            images: List of image tensors.
+            img_masks: List of image masks.
+            latent_z: [B, llm_embed_dim] projected latent vector (already in action_expert width).
+
+        Returns:
+            embs: [B, 1 + num_img_tokens, embed_dim] concatenated embeddings.
+            pad_masks: [B, 1 + num_img_tokens] validity masks.
+            att_masks: [1 + num_img_tokens] attention type masks (0 for bidirectional).
+        """
+        embs = []
+        pad_masks = []
+        att_masks = []
+
+        # Process images (same as embed_prefix)
+        for img, img_mask in zip(images, img_masks, strict=True):
+
+            def image_embed_func(img):
+                return self.paligemma_with_expert.embed_image(img)
+
+            img_emb = self._apply_checkpoint(image_embed_func, img)
+            bsize, num_img_embs = img_emb.shape[:2]
+
+            embs.append(img_emb)
+            pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))
+            att_masks += [0] * num_img_embs
+
+        # Prepend latent_z as first token: [B, 1, embed_dim]
+        latent_z = latent_z.unsqueeze(1)
+        embs.append(latent_z)
+        bsize = latent_z.shape[0]
+        latent_mask = torch.ones(bsize, 1, dtype=torch.bool, device=latent_z.device)
+        pad_masks.append(latent_mask)
+        att_masks += [0]
+
+        embs = torch.cat(embs, dim=1)
+        pad_masks = torch.cat(pad_masks, dim=1)
+        att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
+
+        bsize = pad_masks.shape[0]
+        att_masks = att_masks[None, :].expand(bsize, len(att_masks))
+
+        return embs, pad_masks, att_masks
+
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
         self,
@@ -815,14 +969,20 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         masks,
         noise=None,
         num_steps=None,
+        latent_z: Tensor | None = None,
         **kwargs: Unpack[ActionSelectKwargs],
     ) -> Tensor:
-        """Do a full inference forward and compute the action."""
+        """Do a full inference forward and compute the action.
+
+        Args:
+            latent_z: Optional [B, llm_embed_dim] projected latent vector. If provided,
+                injected as prefix token to replace language prompt during inference.
+        """
         if num_steps is None:
             num_steps = self.config.num_inference_steps
 
-        bsize = tokens.shape[0]
-        device = tokens.device
+        bsize = tokens.shape[0] if tokens is not None else images[0].shape[0]
+        device = tokens.device if tokens is not None else images[0].device
 
         if noise is None:
             # Sample noise with padded dimension as expected by action_in_proj
@@ -830,10 +990,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 bsize,
                 self.config.chunk_size,
                 self.config.max_action_dim,
-            )  # Use config max_action_dim for internal processing
+            )  # Use config max_action dim for internal processing
             noise = self.sample_noise(actions_shape, device)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
+        if latent_z is not None and self._val_enabled:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self._embed_prefix_with_latent(images, img_masks, latent_z)
+        else:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
@@ -1122,12 +1285,18 @@ class PI05Policy(PreTrainedPolicy):
                 logging.warning(f"Skipping state_proj key in pi05 mode: {key}")
                 continue
 
-            # Handle vision tower embedding layer potential differences
-            if "patch_embedding" in key:
-                # Some checkpoints might have this, but current model expects different structure
-                logging.warning(f"Vision embedding key might need handling: {key}")
+        # Handle vision tower embedding layer potential differences
+        if "patch_embedding" in key:
+            # Some checkpoints might have this, but current model expects different structure
+            logging.warning(f"Vision embedding key might need handling: {key}")
 
-            if (
+        # Handle VAL encoder: skip if model doesn't have val encoder but checkpoint does
+        if key.startswith("model.val_encoder.") or key.startswith("val_encoder."):
+            if self.model.val_encoder is None:
+                logging.warning(f"Skipping VAL encoder key (VAL not enabled): {key}")
+                continue
+
+        if (
                 key == "model.paligemma_with_expert.paligemma.lm_head.weight"
                 or key == "paligemma_with_expert.paligemma.lm_head.weight"
             ):
@@ -1135,7 +1304,7 @@ class PI05Policy(PreTrainedPolicy):
                     "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
                 ] = value.clone()
 
-            fixed_state_dict[new_key] = value
+        fixed_state_dict[new_key] = value
 
         return fixed_state_dict
 
@@ -1262,14 +1431,46 @@ class PI05Policy(PreTrainedPolicy):
         images, img_masks = self._preprocess_images(batch)
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
+        # Load z_gold if VAL is enabled and z_gold_path is configured
+        latent_z = None
+        if self.config.val_config.enable and self.config.val_config.z_gold_path is not None:
+            latent_z = self._get_z_gold_for_inference(device=tokens.device)
+
         # Sample actions using the model (pass through RTC kwargs, no separate state needed for PI05)
-        actions = self.model.sample_actions(images, img_masks, tokens, masks, **kwargs)
+        actions = self.model.sample_actions(images, img_masks, tokens, masks, latent_z=latent_z, **kwargs)
 
         # Unpad actions to actual action dimension
         original_action_dim = self.config.output_features[ACTION].shape[0]
         actions = actions[:, :, :original_action_dim]
 
         return actions
+
+    def _get_z_gold_for_inference(self, device: torch.device) -> Tensor | None:
+        """Load pre-computed z_gold vector for inference-time latent injection.
+
+        Returns:
+            [1, llm_embed_dim] projected z_gold tensor, or None if unavailable.
+        """
+        if not hasattr(self, "_z_gold_cache"):
+            self._z_gold_cache = None
+            z_gold_path = self.config.val_config.z_gold_path
+            if z_gold_path is not None:
+                try:
+                    z_gold_raw = torch.load(z_gold_path, map_location=device, weights_only=True)
+                    # z_gold_raw is stored as raw mu [latent_dim]; project through z_projection
+                    with torch.no_grad():
+                        z_gold_mu = z_gold_raw.unsqueeze(0) if z_gold_raw.ndim == 1 else z_gold_raw
+                        if z_gold_mu.shape[-1] != self.config.val_config.latent_dim:
+                            # Already projected, use directly
+                            self._z_gold_cache = z_gold_mu.to(device)
+                        else:
+                            # Project raw latent through the encoder's projection layer
+                            projected = self.model.val_encoder.project_z(z_gold_mu.to(device))
+                            self._z_gold_cache = projected
+                    logging.info("Loaded z_gold from %s", z_gold_path)
+                except Exception as e:
+                    logging.warning("Failed to load z_gold from %s: %s", z_gold_path, e)
+        return self._z_gold_cache
 
     def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training.
@@ -1286,27 +1487,87 @@ class PI05Policy(PreTrainedPolicy):
 
         actions = self.prepare_action(batch)
 
-        # Compute loss (no separate state needed for PI05)
-        losses = self.model.forward(images, img_masks, tokens, masks, actions)
-
-        # Truncate losses to actual action dimensions
-        original_action_dim = self.config.output_features[ACTION].shape[0]
-        losses = losses[:, :, :original_action_dim]
+        # VAL: encode vision features + action chunk into latent space, compute composite loss
+        recon_losses, kl_loss = self._compute_val_loss(images, img_masks, tokens, masks, actions)
 
         loss_dict = {
-            "loss_per_dim": losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
+            "loss_per_dim": recon_losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
+            "kl_loss": kl_loss.item() if isinstance(kl_loss, Tensor) else float(kl_loss),
         }
 
         if reduction == "none":
-            # Return per-sample losses (B,) by averaging over time and action dims
-            per_sample_loss = losses.mean(dim=(1, 2))
+            per_sample_loss = recon_losses.mean(dim=(1, 2))
             loss_dict["loss"] = per_sample_loss.mean().item()
             return per_sample_loss, loss_dict
         else:
-            # Default: return scalar mean loss
-            loss = losses.mean()
+            loss = recon_losses.mean()
             loss_dict["loss"] = loss.item()
             return loss, loss_dict
+
+    def _compute_val_loss(
+        self, images, img_masks, tokens, masks, actions
+    ) -> tuple[Tensor, float | Tensor]:
+        """Compute reconstruction + KL loss for VAL training.
+
+        When VAL is disabled, falls back to standard flow-matching MSE loss.
+        When VAL is enabled, the reconstruction loss is weighted by advantage:
+        only top-k advantage samples (or advantage-weighted) contribute to reconstruction loss.
+
+        Returns:
+            recon_losses: [B, chunk_size, action_dim] per-element reconstruction loss.
+            kl_loss: scalar KL divergence loss (0 when VAL disabled).
+        """
+        if not self.config.val_config.enable:
+            # Standard flow-matching path (no VAL)
+            losses = self.model.forward(images, img_masks, tokens, masks, actions)
+            return losses, 0.0
+
+        # VAL enabled: extract pooled vision features for encoder input
+        # Pool vision features across spatial dimensions
+        pooled_vision = self._pool_vision_features(images, img_masks)
+
+        # Flatten action chunk: [B, chunk_size, action_dim] -> [B, chunk_size * action_dim]
+        bsize = actions.shape[0]
+        action_flat = actions.reshape(bsize, -1)
+
+        # Encode: get projected z, raw z, mu, logvar
+        z_proj, _, mu, logvar = self.model.val_encoder(pooled_vision, action_flat)
+
+        # Forward pass through model with latent_z replacing language prefix
+        # Note: tokens/masks are not used in _embed_prefix_with_latent path
+        recon_losses = self.model.forward(
+            images, img_masks, tokens, masks, actions, latent_z=z_proj
+        )
+
+        # KL divergence: 0.5 * sum(exp(logvar) + mu^2 - 1 - logvar)
+        kl_loss = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp(), dim=-1).mean()
+
+        return recon_losses, kl_loss
+
+    def _pool_vision_features(self, images, img_masks) -> Tensor:
+        """Extract and pool vision features from SigLIP backbone.
+
+        Returns:
+            [B, vision_dim] pooled vision feature vector.
+        """
+        # Use the first available camera image (can be extended to multi-camera pooling)
+        img = images[0]
+        if img.device != next(self.parameters()).device:
+            img = img.to(next(self.parameters()).device)
+
+        def image_embed_func(i):
+            return self.model.paligemma_with_expert.embed_image(i)
+
+        if self.model.gradient_checkpointing_enabled and self.training:
+            img_emb = torch.utils.checkpoint.checkpoint(
+                image_embed_func, img, use_reentrant=False, preserve_rng_state=False
+            )
+        else:
+            img_emb = image_embed_func(img)
+
+        # Global average pooling over spatial tokens: [B, N, D] -> [B, D]
+        pooled = img_emb.mean(dim=1)
+        return pooled
 
     def _get_default_peft_targets(self) -> dict[str, any]:
         """Return default PEFT target modules for PI0.5 fine-tuning."""
